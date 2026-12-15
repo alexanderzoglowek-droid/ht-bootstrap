@@ -1,0 +1,327 @@
+#!/bin/bash
+#   ht-bootstrap [oeffnen] --zugang-id <uuid> --name ak-api-z<id8> --ablauf <UTC, ISO 8601> --ausgang <ip[,ip...]>
+#                --pub '<ed25519 oeffentlicher Schluessel der API>' [--erwartet SHA256:...] [--ohne-nachweis]
+#   ht-bootstrap --schliessen jetzt|ablauf|fehler --zugang-id <uuid>
+# Die ersten drei Befehle sind absichtlich CR-sicher (Kommentar am Zeilenende): so wird eine CRLF-Datei erkannt, bevor
+# bash an ihr scheitert.
+export LC_ALL=C #
+crlf_halt() { printf 'AK_ZUGANG schritt=datei ergebnis=BLOCKED grund=crlf\nAK_ZUGANG=BLOCKED grund=crlf\n'; exit 2; } #
+if grep -q "$(printf '\r')" -- "$0" 2>/dev/null; then crlf_halt; fi #
+set -Eeuo pipefail
+umask 077
+
+# Nur Tests setzen diese beiden Werte (Praefix fuer alle Pfade, Ersatz fuer die Pruefung auf root).
+WURZEL="${AK_BOOTSTRAP_WURZEL:-}"
+EUID_WERT="${AK_BOOTSTRAP_EUID:-$EUID}"
+ETC_ZUGANG="$WURZEL/etc/ak-zugang"
+SUDOERS_D="$WURZEL/etc/sudoers.d"
+VARLIB="$WURZEL/var/lib/ak-zugang"
+HOSTKEY_DATEI="$WURZEL/etc/ssh/ssh_host_ed25519_key.pub"
+SYSTEMD_DIR="$WURZEL/run/systemd/system"
+
+UUID_MUSTER='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+NAME_MUSTER='^ak-api-z[0-9a-f]{8}$'
+ISO_MUSTER='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+AUSGANG_MUSTER='^[0-9a-fA-F.:]{2,39}(,[0-9a-fA-F.:]{2,39}){0,7}$'
+PUB_MUSTER='^ssh-ed25519 [A-Za-z0-9+/=]+( [^[:cntrl:]]*)?$'
+FP_MUSTER='^SHA256:[A-Za-z0-9+/]{43}$'
+NACHWEIS_MUSTER='^[0-9a-f]{64}$'
+SCHLIESS_MUSTER='^(jetzt|ablauf|fehler)$'
+
+ABSCHLUSS=0
+say() { printf 'AK_ZUGANG schritt=%s ergebnis=%s%s\n' "$1" "$2" "${3:+ grund=$3}"; }
+halt() { say "$1" BLOCKED "$2"; printf 'AK_ZUGANG=BLOCKED grund=%s\n' "$2"; ABSCHLUSS=1; exit 2; }
+ende_pass() { ABSCHLUSS=1; printf 'AK_ZUGANG=PASS\n'; exit 0; }
+abschluss_pruefen() { if (( ABSCHLUSS == 0 )); then printf 'AK_ZUGANG=BLOCKED grund=unerwartet\n'; fi; }
+trap abschluss_pruefen EXIT
+
+# sshd_zulaesst <benutzer> [<adresse>] - laesst die wirksame sshd-Konfiguration den Benutzer zu? Rein lesend (sshd -T).
+# Rueckgabe 0 = zugelassen, 1 = gesperrt (SSHD_SPERRE = sperrende Zeile), 2 = nicht pruefbar (kein sshd).
+sshd_zulaesst() {
+  local n="$1" a="${2:-127.0.0.1}" sshd="" t k w p g gruppen gesetzt treffer
+  if command -v sshd >/dev/null 2>&1; then sshd="$(command -v sshd)"; elif [[ -x /usr/sbin/sshd ]]; then sshd=/usr/sbin/sshd; fi
+  [[ -n "$sshd" ]] || return 2
+  t="$("$sshd" -T -C "user=$n,host=$a,addr=$a" 2>/dev/null)" || t="$("$sshd" -T 2>/dev/null)" || t=""
+  [[ -n "$t" ]] || return 2
+  SSHD_SPERRE=""
+  if id "$n" >/dev/null 2>&1; then gruppen="$(id -Gn "$n")"; else gruppen="$n"; fi
+  for k in allowusers allowgroups; do
+    gesetzt=0; treffer=0
+    while read -r w p; do
+      [[ "$w" == "$k" ]] || continue
+      gesetzt=1; p="${p%%@*}"
+      [[ "$p" == '!'* ]] && continue
+      if [[ "$k" == allowusers ]]; then
+        # shellcheck disable=SC2053
+        if [[ "$n" == $p ]]; then treffer=1; fi
+      else
+        for g in $gruppen; do
+          # shellcheck disable=SC2053
+          if [[ "$g" == $p ]]; then treffer=1; fi
+        done
+      fi
+    done <<<"$t"
+    if (( gesetzt == 1 && treffer == 0 )); then
+      SSHD_SPERRE="$(grep "^$k " <<<"$t" | tr '\n' ' ' | tr -c '[:print:]' '_')"
+      return 1
+    fi
+  done
+  for k in denyusers denygroups; do
+    while read -r w p; do
+      [[ "$w" == "$k" ]] || continue
+      p="${p%%@*}"
+      if [[ "$k" == denyusers ]]; then
+        # shellcheck disable=SC2053
+        if [[ "$n" == $p ]]; then SSHD_SPERRE="$k $p"; return 1; fi
+      else
+        for g in $gruppen; do
+          # shellcheck disable=SC2053
+          if [[ "$g" == $p ]]; then SSHD_SPERRE="$k $p"; return 1; fi
+        done
+      fi
+    done <<<"$t"
+  done
+  return 0
+}
+
+# schliessen_lauf <jetzt|ablauf|fehler> - Schliessen eines Zugangs. Schritte:
+# 1. alles aus angelegt rueckwaerts entfernen, 2. sudoers, authorized_keys, Konto sofort
+# abgelaufen, 3. Benutzer und /etc/ak-zugang/<id> nach 60 s (unabhaengig von der Sitzung); bei fehler sofort, weil
+# dann nie eine Sitzung bestand. Fehlendes ist kein Fehler.
+schliessen_lauf() {
+  local modus="$1" d="$ETC_ZUGANG/$ZID" art wert job
+  set +e
+  trap - ERR
+  if [[ ! -f "$d/zugang.conf" ]]; then
+    say zugang SKIP nicht_vorhanden
+    if [[ "$modus" == fehler ]]; then rm -rf -- "$d"; fi
+    return 0
+  fi
+  # shellcheck source=/dev/null
+  . "$d/zugang.conf"   # NAME, SUDOERS, UNIT, HOMED (von diesem Skript geschrieben, root 0600, keine Geheimnisse)
+  [[ "$NAME" =~ $NAME_MUSTER ]] || halt zugang argument_ungueltig
+  sshd_bin() { command -v sshd || echo /usr/sbin/sshd; }
+  sshd_reload() { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || pkill -HUP -o -x sshd; }
+  if [[ -f "$d/angelegt" ]]; then
+    while read -r art wert; do
+      [[ -n "${art:-}" && -n "${wert:-}" ]] || continue
+      case "$art" in
+        benutzer)
+          if [[ "$wert" != "$NAME" ]] && id "$wert" >/dev/null 2>&1; then
+            pkill -u "$wert" 2>/dev/null; sleep 1; pkill -KILL -u "$wert" 2>/dev/null
+            userdel --remove "$wert" 2>/dev/null || userdel "$wert" 2>/dev/null || true
+          fi ;;
+        datei)
+          [[ "$wert" == /* ]] && rm -f -- "$wert" ;;
+        sshd_dropin)
+          if [[ "$wert" == /etc/ssh/sshd_config.d/* && -e "$wert" ]]; then
+            rm -f -- "$wert"
+            if "$(sshd_bin)" -t 2>/dev/null; then sshd_reload >/dev/null 2>&1 || true; fi
+          fi ;;
+      esac
+    done < <(tac "$d/angelegt")
+    : >"$d/angelegt"
+  fi
+  say profile OK
+  rm -f -- "$SUDOERS" "$HOMED/.ssh/authorized_keys"
+  usermod -e 1 "$NAME" 2>/dev/null || true
+  say zugang_gesperrt OK
+  job="$d/ende.sh"
+  cat >"$job" <<JOB
+#!/bin/sh
+pkill -u '$NAME' 2>/dev/null; sleep 2; pkill -KILL -u '$NAME' 2>/dev/null
+userdel --remove '$NAME' 2>/dev/null || userdel '$NAME' 2>/dev/null
+rm -rf -- '$HOMED'
+systemctl stop '$UNIT.timer' '$UNIT.service' 2>/dev/null
+rm -rf -- '$d'
+logger -t ak-zugang '$NAME geschlossen' 2>/dev/null
+JOB
+  chmod 0700 "$job"
+  if [[ "$modus" == fehler ]]; then
+    /bin/sh "$job"
+    say benutzer_entfernen OK
+  elif command -v systemd-run >/dev/null 2>&1 && [[ -d "$SYSTEMD_DIR" ]]; then
+    systemd-run --quiet --unit="$UNIT-ende" --timer-property=AccuracySec=1s --on-active=60 /bin/sh "$job" 2>/dev/null \
+      || systemd-run --quiet --timer-property=AccuracySec=1s --on-active=60 /bin/sh "$job"
+    say benutzer_entfernen OK geplant_in_60s
+  else
+    setsid nohup sh -c "sleep 60; exec /bin/sh '$job'" >/dev/null 2>&1 </dev/null &
+    say benutzer_entfernen OK geplant_in_60s
+  fi
+  return 0
+}
+
+# --- Argumente (nur oeffentliche Werte), jedes vor jeder Aenderung gegen sein Muster geprueft ---
+MODUS=oeffnen; SCHLIESSMODUS=""; ZID=""; NAME=""; ABLAUF_ISO=""; AUSGANG=""; PUB=""; ERWARTET=""; OHNE_NACHWEIS=0
+if [[ "${1:-}" == oeffnen || "${1:-}" == "öffnen" ]]; then shift; fi
+while (( $# > 0 )); do
+  case "$1" in
+    --ohne-nachweis) OHNE_NACHWEIS=1; shift ;;
+    --schliessen) (( $# >= 2 )) || halt argumente argument_ungueltig; MODUS=schliessen; SCHLIESSMODUS="$2"; shift 2 ;;
+    --zugang-id) (( $# >= 2 )) || halt argumente argument_ungueltig; ZID="$2"; shift 2 ;;
+    --name) (( $# >= 2 )) || halt argumente argument_ungueltig; NAME="$2"; shift 2 ;;
+    --ablauf) (( $# >= 2 )) || halt argumente argument_ungueltig; ABLAUF_ISO="$2"; shift 2 ;;
+    --ausgang) (( $# >= 2 )) || halt argumente argument_ungueltig; AUSGANG="$2"; shift 2 ;;
+    --pub) (( $# >= 2 )) || halt argumente argument_ungueltig; PUB="$2"; shift 2 ;;
+    --erwartet) (( $# >= 2 )) || halt argumente argument_ungueltig; ERWARTET="$2"; shift 2 ;;
+    *) halt argumente argument_ungueltig ;;
+  esac
+done
+[[ "$ZID" =~ $UUID_MUSTER ]] || halt argumente argument_ungueltig
+if [[ "$MODUS" == schliessen ]]; then
+  [[ "$SCHLIESSMODUS" =~ $SCHLIESS_MUSTER ]] || halt argumente argument_ungueltig
+else
+  [[ "$NAME" =~ $NAME_MUSTER && "$NAME" == "ak-api-z${ZID:0:8}" ]] || halt argumente argument_ungueltig
+  [[ "$ABLAUF_ISO" =~ $ISO_MUSTER ]] || halt argumente argument_ungueltig
+  [[ "$AUSGANG" =~ $AUSGANG_MUSTER ]] || halt argumente argument_ungueltig
+  [[ "$PUB" =~ $PUB_MUSTER ]] || halt argumente argument_ungueltig
+  [[ -z "$ERWARTET" || "$ERWARTET" =~ $FP_MUSTER ]] || halt argumente argument_ungueltig
+fi
+say argumente OK
+
+# --- Vorpruefungen: bis hierher ist am Server nichts geaendert ---
+[[ "$EUID_WERT" -eq 0 ]] || halt root kein_root
+if [[ "$MODUS" == schliessen ]]; then
+  schliessen_lauf "$SCHLIESSMODUS"
+  ende_pass
+fi
+# Nur Linux mit useradd, usermod -e, systemd und /etc/sudoers.d
+[[ "$(uname -s)" == Linux ]] || halt system system_ungeeignet
+for b in useradd usermod userdel passwd visudo systemd-run systemctl install date; do
+  command -v "$b" >/dev/null 2>&1 || halt system system_ungeeignet
+done
+[[ -d "$SUDOERS_D" && -d "$SYSTEMD_DIR" ]] || halt system system_ungeeignet
+say system OK
+[[ -f "$0" && -r "$0" ]] || halt datei selbst_fehlt   # das Skript legt eine Kopie fuer das Schliessen ab
+ABLAUF="$(date -u -d "$ABLAUF_ISO" +%s)" || halt ablauf argument_ungueltig
+(( ABLAUF > $(date +%s) + 60 )) || halt ablauf ablauf_vorbei
+
+D="$ETC_ZUGANG/$ZID"
+NACHWEIS=""
+if (( OHNE_NACHWEIS == 0 )); then
+  if [[ -t 0 ]]; then halt nachweis nachweis_fehlt; fi
+  IFS= read -r -t 10 NACHWEIS || true
+  [[ -n "$NACHWEIS" ]] || halt nachweis nachweis_fehlt
+  [[ "$NACHWEIS" =~ $NACHWEIS_MUSTER ]] || halt nachweis nachweis_ungueltig
+  if [[ -e "$D/nachweis" && "$(stat -c %a "$D/nachweis")" != 400 ]]; then halt nachweis nachweis_datei_modus; fi
+fi
+
+command -v ssh-keygen >/dev/null 2>&1 && [[ -r "$HOSTKEY_DATEI" ]] || halt hostkey hostkey_fehlt
+FP="$(ssh-keygen -lf "$HOSTKEY_DATEI" 2>/dev/null | awk '{print $2}')" || true
+[[ "$FP" =~ $FP_MUSTER ]] || halt hostkey hostkey_fehlt
+[[ -z "$ERWARTET" || "$FP" == "$ERWARTET" ]] || halt hostkey host_key_geaendert
+say hostkey OK
+# Vorpruefung sshd: laesst AllowUsers/AllowGroups/DenyUsers den Zugangsbenutzer nicht zu, sofort Schluss, bevor etwas
+# angelegt wird. Nur lesen; sshd bleibt unveraendert.
+rc_sshd=0; sshd_zulaesst "$NAME" "${AUSGANG%%,*}" || rc_sshd=$?
+case "$rc_sshd" in
+  0) say sshd OK ;;
+  1) printf 'Hinweis: sshd laesst %s nicht zu (%s).\n' "$NAME" "${SSHD_SPERRE:-}" >&2
+     halt sshd sshd_allowusers_sperrt ;;
+  *) say sshd SKIP ;;
+esac
+
+HOMED="$VARLIB/$NAME"
+SUDOERS="$SUDOERS_D/ak-zugang-${ZID:0:8}"
+UNIT="ak-zugang-${ZID:0:8}-ablauf"
+if id "$NAME" >/dev/null 2>&1 && [[ ! -f "$D/zugang.conf" ]]; then
+  halt benutzer benutzer_vorhanden   # fremder Benutzer gleichen Namens: nichts anfassen
+fi
+ZUSTAND="name=$NAME ablauf=$ABLAUF ausgang=$AUSGANG pub=$PUB"
+GLEICH=0
+if [[ -f "$D/zustand" && "$(cat "$D/zustand")" == "$ZUSTAND" ]]; then GLEICH=1; fi
+
+# --- Ab hier wird geaendert; bei einem Fehler nimmt rueck_fehler zurueck, was dieser Lauf neu angelegt hat ---
+D_NEU=0
+[[ -d "$D" ]] || D_NEU=1
+install -d -m 0700 "$ETC_ZUGANG" "$D"
+printf 'NAME=%q\nSUDOERS=%q\nUNIT=%q\nHOMED=%q\n' "$NAME" "$SUDOERS" "$UNIT" "$HOMED" >"$D/zugang.conf"
+chmod 0600 "$D/zugang.conf"
+[[ -f "$D/angelegt" ]] || install -m 0600 /dev/null "$D/angelegt"
+angelegt() { printf '%s %s\n' "$1" "$2" >>"$D/angelegt"; }
+rueck_fehler() {
+  trap - ERR
+  say aufraeumen OK
+  if (( D_NEU == 1 )); then schliessen_lauf fehler || true; fi
+  ABSCHLUSS=1
+  printf 'AK_ZUGANG=BLOCKED grund=einrichten_fehlgeschlagen\n'
+  exit 2
+}
+trap rueck_fehler ERR
+
+# Kopie dieser Datei fuer das Schliessen (Timer und Lauf zugang/schliessen rufen --schliessen)
+if cmp -s "$0" "$D/ht-bootstrap" 2>/dev/null; then
+  say skript SKIP
+else
+  install -m 0700 "$0" "$D/ht-bootstrap"
+  say skript OK
+fi
+
+# 1. Benutzer ohne Passwort, Konto laeuft ab (usermod -e: Tagesgrenze, der Tag nach dem Ablauf)
+install -d -m 0755 "$VARLIB"
+USER_DA=0
+if id "$NAME" >/dev/null 2>&1; then USER_DA=1; fi
+if (( USER_DA == 1 && GLEICH == 1 )); then
+  say benutzer SKIP
+else
+  if (( USER_DA == 0 )); then
+    useradd --system --create-home --home-dir "$HOMED" --shell /bin/bash --comment "temporaerer Zugang der Admin-API" "$NAME"
+  fi
+  passwd -l "$NAME" >/dev/null
+  usermod -e "$(date -d "@$((ABLAUF + 86400))" +%F)" "$NAME"
+  say benutzer OK
+fi
+
+# 2. Schluessel der API, nur bis zum Ablauf (Ortszeit des Servers, wie sshd sie liest), nur von den Ausgaengen des Clusters
+AK="$HOMED/.ssh/authorized_keys"
+ZEILE="$(printf 'expiry-time="%s",from="%s" %s' "$(date -d "@$ABLAUF" +%Y%m%d%H%M)" "$AUSGANG" "$PUB")"
+if [[ -f "$AK" && "$(cat "$AK")" == "$ZEILE" ]]; then
+  say schluessel SKIP
+else
+  install -d -m 0700 "$HOMED/.ssh"
+  chown "$NAME:$NAME" "$HOMED/.ssh"
+  printf '%s\n' "$ZEILE" >"$AK"
+  chown "$NAME:$NAME" "$AK"
+  chmod 0600 "$AK"
+  say schluessel OK
+fi
+angelegt datei "$AK"
+
+# 3. sudo ohne Passwort (die Profile brauchen root), vorher geprueft
+SUDO_INHALT="$(printf '# temporaerer Zugang der Admin-API, bis %s\n%s ALL=(root) NOPASSWD: ALL' "$(date -d "@$ABLAUF" '+%F %T %Z')" "$NAME")"
+if [[ -f "$SUDOERS" && "$(cat "$SUDOERS")" == "$SUDO_INHALT" ]]; then
+  say sudo SKIP
+else
+  tmp="$(mktemp)"
+  printf '%s\n' "$SUDO_INHALT" >"$tmp"
+  if ! visudo -cqf "$tmp"; then rm -f "$tmp"; false; fi
+  install -m 0440 "$tmp" "$SUDOERS"
+  rm -f "$tmp"
+  say sudo OK
+fi
+angelegt datei "$SUDOERS"
+
+# 4. Selbstschutz: Timer schliesst zum Ablauf auf dem Server selbst
+if (( GLEICH == 1 )) && systemctl is-active --quiet "$UNIT.timer" 2>/dev/null; then
+  say timer SKIP
+else
+  systemctl stop "$UNIT.timer" >/dev/null 2>&1 || true
+  systemd-run --quiet --unit="$UNIT" --timer-property=AccuracySec=1s \
+    --on-calendar="$(date -u -d "@$ABLAUF" '+%Y-%m-%d %H:%M:%S UTC')" /bin/bash "$D/ht-bootstrap" --schliessen ablauf --zugang-id "$ZID"
+  say timer OK
+fi
+
+# 5. Nachweis (nur Weg von Hand): eine Datei 0400 root mit Nachweis und Fingerabdruck; ein zweiter Lauf ersetzt sie
+if [[ -n "$NACHWEIS" ]]; then
+  say einrichten OK
+  tmp="$(mktemp "$D/.nachweis.XXXXXX")"
+  printf 'nachweis=%s\nhostkey=%s\n' "$NACHWEIS" "$FP" >"$tmp"
+  chmod 0400 "$tmp"
+  mv -f "$tmp" "$D/nachweis"
+  say nachweis OK
+  printf 'Zugang %s bereit. Jetzt zugang_bestaetigen mit zugang_id %s.\n' "$NAME" "$ZID"
+fi
+printf '%s\n' "$ZUSTAND" >"$D/zustand"
+trap - ERR
+printf 'AK_ZUGANG hostkey=%s\n' "$FP"
+ende_pass
