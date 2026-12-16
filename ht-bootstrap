@@ -1,6 +1,6 @@
 #!/bin/bash
 #   ht-bootstrap [oeffnen] --zugang-id <uuid> --name ak-api-z<id8> --ablauf <UTC, ISO 8601> --ausgang <ip[,ip...]>
-#                --pub '<ed25519 oeffentlicher Schluessel der API>' [--erwartet SHA256:...] [--ohne-nachweis]
+#                --pub '<ed25519 oeffentlicher Schluessel der API>' [--erwartet SHA256:...] [--ohne-nachweis | --nachweis <64 Hex>]
 #   ht-bootstrap --schliessen jetzt|ablauf|fehler --zugang-id <uuid>
 # Die ersten drei Befehle sind absichtlich CR-sicher (Kommentar am Zeilenende): so wird eine CRLF-Datei erkannt, bevor
 # bash an ihr scheitert.
@@ -153,10 +153,12 @@ JOB
 
 # --- Argumente (nur oeffentliche Werte), jedes vor jeder Aenderung gegen sein Muster geprueft ---
 MODUS=oeffnen; SCHLIESSMODUS=""; ZID=""; NAME=""; ABLAUF_ISO=""; AUSGANG=""; PUB=""; ERWARTET=""; OHNE_NACHWEIS=0
+NACHWEIS_ARG=""; NACHWEIS_GESETZT=0   # --nachweis: Einzeiler aus der oeffentlichen Kopie (zugang §2.6a), sonst stdin
 if [[ "${1:-}" == oeffnen || "${1:-}" == "öffnen" ]]; then shift; fi
 while (( $# > 0 )); do
   case "$1" in
     --ohne-nachweis) OHNE_NACHWEIS=1; shift ;;
+    --nachweis) (( $# >= 2 )) || halt argumente argument_ungueltig; NACHWEIS_ARG="$2"; NACHWEIS_GESETZT=1; shift 2 ;;
     --schliessen) (( $# >= 2 )) || halt argumente argument_ungueltig; MODUS=schliessen; SCHLIESSMODUS="$2"; shift 2 ;;
     --zugang-id) (( $# >= 2 )) || halt argumente argument_ungueltig; ZID="$2"; shift 2 ;;
     --name) (( $# >= 2 )) || halt argumente argument_ungueltig; NAME="$2"; shift 2 ;;
@@ -170,12 +172,17 @@ done
 [[ "$ZID" =~ $UUID_MUSTER ]] || halt argumente argument_ungueltig
 if [[ "$MODUS" == schliessen ]]; then
   [[ "$SCHLIESSMODUS" =~ $SCHLIESS_MUSTER ]] || halt argumente argument_ungueltig
+  (( NACHWEIS_GESETZT == 0 )) || halt argumente argument_ungueltig
 else
   [[ "$NAME" =~ $NAME_MUSTER && "$NAME" == "ak-api-z${ZID:0:8}" ]] || halt argumente argument_ungueltig
   [[ "$ABLAUF_ISO" =~ $ISO_MUSTER ]] || halt argumente argument_ungueltig
   [[ "$AUSGANG" =~ $AUSGANG_MUSTER ]] || halt argumente argument_ungueltig
   [[ "$PUB" =~ $PUB_MUSTER ]] || halt argumente argument_ungueltig
   [[ -z "$ERWARTET" || "$ERWARTET" =~ $FP_MUSTER ]] || halt argumente argument_ungueltig
+  if (( NACHWEIS_GESETZT == 1 )); then
+    (( OHNE_NACHWEIS == 0 )) || halt nachweis nachweis_doppelt
+    [[ "$NACHWEIS_ARG" =~ $NACHWEIS_MUSTER ]] || halt nachweis nachweis_ungueltig
+  fi
 fi
 say argumente OK
 
@@ -199,9 +206,15 @@ ABLAUF="$(date -u -d "$ABLAUF_ISO" +%s)" || halt ablauf argument_ungueltig
 D="$ETC_ZUGANG/$ZID"
 NACHWEIS=""
 if (( OHNE_NACHWEIS == 0 )); then
-  if [[ -t 0 ]]; then halt nachweis nachweis_fehlt; fi
-  IFS= read -r -t 10 NACHWEIS || true
-  [[ -n "$NACHWEIS" ]] || halt nachweis nachweis_fehlt
+  if (( NACHWEIS_GESETZT == 1 )); then  # Einzeiler aus der oeffentlichen Kopie (zugang §2.6a): Nachweis als Argument, stdin muss leer sein
+    if [[ ! -t 0 ]]; then IFS= read -r -t 1 NACHWEIS || true; fi
+    [[ -z "$NACHWEIS" ]] || halt nachweis nachweis_doppelt
+    NACHWEIS="$NACHWEIS_ARG"
+  else
+    if [[ -t 0 ]]; then halt nachweis nachweis_fehlt; fi
+    IFS= read -r -t 10 NACHWEIS || true
+    [[ -n "$NACHWEIS" ]] || halt nachweis nachweis_fehlt
+  fi
   [[ "$NACHWEIS" =~ $NACHWEIS_MUSTER ]] || halt nachweis nachweis_ungueltig
   if [[ -e "$D/nachweis" && "$(stat -c %a "$D/nachweis")" != 400 ]]; then halt nachweis nachweis_datei_modus; fi
 fi
